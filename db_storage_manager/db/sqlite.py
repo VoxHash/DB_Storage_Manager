@@ -3,9 +3,8 @@ SQLite database connection
 """
 
 import asyncio
-import shutil
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 import aiosqlite
 
 from .base import (
@@ -40,6 +39,23 @@ class SQLiteConnection(DatabaseConnection):
             self.connection = None
         self.connected = False
 
+    async def _dbstat_sizes(self) -> Optional[Dict[str, int]]:
+        """Bytes per table/index from the dbstat virtual table, or None when the
+        SQLite build lacks SQLITE_ENABLE_DBSTAT_VTAB."""
+        try:
+            cursor = await self.connection.execute(
+                "SELECT name, SUM(pgsize) FROM dbstat GROUP BY name"
+            )
+        except Exception:
+            return None
+        return {name: int(size or 0) for name, size in await cursor.fetchall()}
+
+    async def _index_owners(self) -> Dict[str, str]:
+        cursor = await self.connection.execute(
+            "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'"
+        )
+        return {name: table for name, table in await cursor.fetchall()}
+
     async def analyze_storage(self) -> StorageAnalysis:
         """Analyze SQLite storage"""
         if not self.connection:
@@ -62,6 +78,13 @@ class SQLiteConnection(DatabaseConnection):
 
         table_rows = await cursor.fetchall()
         table_count = len(table_rows)
+        object_sizes = await self._dbstat_sizes()
+        index_owner = await self._index_owners()
+        index_sizes: Dict[str, int] = {}
+        for index_name, table_name in index_owner.items():
+            index_sizes[table_name] = index_sizes.get(table_name, 0) + (
+                object_sizes or {}
+            ).get(index_name, 0)
 
         for (table_name,) in table_rows:
             # Get row count
@@ -70,15 +93,18 @@ class SQLiteConnection(DatabaseConnection):
             )
             row_count = (await count_cursor.fetchone())[0]
 
-            # Approximate table size (distribute total DB size)
-            table_size = db_size // table_count if table_count > 0 else 0
+            if object_sizes is not None:
+                table_size = object_sizes.get(table_name, 0)
+            else:
+                # Approximate table size (distribute total DB size)
+                table_size = db_size // table_count if table_count > 0 else 0
 
             tables.append(
                 {
                     "name": table_name,
                     "size": table_size,
                     "rowCount": row_count,
-                    "indexSize": 0,
+                    "indexSize": index_sizes.get(table_name, 0),
                     "bloat": 0.0,
                 }
             )
@@ -100,13 +126,15 @@ class SQLiteConnection(DatabaseConnection):
                 {
                     "name": index_name,
                     "tableName": table_name,
-                    "size": 0,
+                    "size": (object_sizes or {}).get(index_name, 0),
                     "bloat": 0.0,
                 }
             )
 
         largest_table = (
-            tables[0] if tables else {"name": "N/A", "size": 0, "rowCount": 0}
+            max(tables, key=lambda t: t["size"])
+            if tables
+            else {"name": "N/A", "size": 0, "rowCount": 0}
         )
 
         return {
@@ -248,8 +276,10 @@ class SQLiteConnection(DatabaseConnection):
         backup_file = Path(backup_path)
         backup_file.parent.mkdir(parents=True, exist_ok=True)
 
-        # Copy database file
-        shutil.copy2(db_path, backup_file)
+        # Online backup API: a consistent snapshot that includes pages still in
+        # the -wal file, which a plain file copy of the main db would miss.
+        async with aiosqlite.connect(str(backup_file)) as target:
+            await self.connection.backup(target)
         size = backup_file.stat().st_size
 
         return {"path": str(backup_file), "size": size}
@@ -260,13 +290,11 @@ class SQLiteConnection(DatabaseConnection):
         if not backup_file.exists():
             raise FileNotFoundError(f"Backup file not found: {backup_path}")
 
-        db_path = Path(self.config.database or self.config.connection_string)
+        if not self.connection:
+            await self.connect()
 
-        # Disconnect before restoring
-        await self.disconnect()
-
-        # Copy backup file to database location
-        shutil.copy2(backup_file, db_path)
-
-        # Reconnect
-        await self.connect()
+        # Restore through the backup API so SQLite rewrites the live database and
+        # its WAL together; overwriting the file under an existing -wal/-shm pair
+        # lets stale WAL frames be replayed on top of the restored pages.
+        async with aiosqlite.connect(str(backup_file)) as source:
+            await source.backup(self.connection)
